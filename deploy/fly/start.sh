@@ -25,4 +25,4 @@ with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
         raise SystemExit("ERROR: migrated database is missing required tables.")
 PY
 
-exec python -m app.main
+exec python /app/supervisor.py

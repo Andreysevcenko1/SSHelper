@@ -6,6 +6,7 @@
 !deploy/fly/
 !deploy/fly/Dockerfile
 !deploy/fly/start.sh
+!deploy/fly/supervisor.py
 **/.env
 **/.env.*
 **/*.db
