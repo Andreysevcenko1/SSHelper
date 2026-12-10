@@ -88,12 +88,22 @@ def service_disabled(service):
     return output.strip() in {"disabled", "masked"}
 
 
+def ensure_google_sshelper_stopped():
+    if service_active("sshelper.service"):
+        require(["sudo", "-n", "systemctl", "stop", "sshelper.service"], timeout=90)
+    if not service_stopped("sshelper.service"):
+        raise RuntimeError("Could not confirm Google SSHelper is stopped")
+    if not service_disabled("sshelper.service"):
+        require(["sudo", "-n", "systemctl", "disable", "sshelper.service"], timeout=90)
+    if not service_disabled("sshelper.service"):
+        raise RuntimeError("Could not confirm Google SSHelper is disabled")
+
+
 def fly_runtime_check(gram_ready):
     gram_check = "assert gram" if gram_ready else "assert not gram"
     ssh(f"""
 import json, urllib.error, urllib.request
 from pathlib import Path
-supervisor = None
 commands = []
 for proc in Path('/proc').glob('[0-9]*/cmdline'):
     try:
@@ -159,9 +169,8 @@ def main(resume=False):
     ])
     if require(["git", "status", "--porcelain", "--untracked-files=no"]).strip():
         raise RuntimeError("Deployment checkout has tracked changes")
-    if (not service_active("grambot.service") or not service_stopped("sshelper.service")
-            or not service_disabled("sshelper.service")):
-        raise RuntimeError("Expected Gram active and Google SSHelper stopped and disabled")
+    if not service_active("grambot.service"):
+        raise RuntimeError("Expected Gram active on Google")
     require(["sudo", "-n", "true"])
     machine_ids = require([FLY, "machine", "list", "--app", APP, "--quiet"]).split()
     if machine_ids != [MACHINE]:
@@ -216,6 +225,7 @@ except (urllib.error.URLError, ValueError, OSError):
     raise RuntimeError('Gram Telegram authentication failed') from None
 """)
     fly_runtime_check(gram_ready=False)
+    ensure_google_sshelper_stopped()
     if not service_active("grambot.service"):
         raise RuntimeError("Gram is no longer active on Google")
 

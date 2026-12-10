@@ -105,3 +105,38 @@ def test_command_keeps_partial_output_on_timeout(monkeypatch):
         raise subprocess.TimeoutExpired(args[0], 1, output=b"done\n")
     monkeypatch.setattr(cutover.subprocess, "run", timeout)
     assert cutover.command(["fly"], timeout=1) == (124, "done\n")
+
+
+@pytest.mark.parametrize(("active", "disabled"), [(False, True), (False, False), (True, False)])
+def test_google_sshelper_is_disabled_before_gram_cutover(monkeypatch, active, disabled):
+    states = {"active": active, "disabled": disabled}
+    calls = []
+
+    def fake_active(service):
+        assert service == "sshelper.service"
+        return states["active"]
+
+    def fake_stopped(service):
+        assert service == "sshelper.service"
+        return not states["active"]
+
+    def fake_disabled(service):
+        assert service == "sshelper.service"
+        return states["disabled"]
+
+    def fake_require(args, **kwargs):
+        calls.append(args)
+        if args[-2:] == ["stop", "sshelper.service"]:
+            states["active"] = False
+        if args[-2:] == ["disable", "sshelper.service"]:
+            states["disabled"] = True
+        return ""
+
+    monkeypatch.setattr(cutover, "service_active", fake_active)
+    monkeypatch.setattr(cutover, "service_stopped", fake_stopped)
+    monkeypatch.setattr(cutover, "service_disabled", fake_disabled)
+    monkeypatch.setattr(cutover, "require", fake_require)
+    cutover.ensure_google_sshelper_stopped()
+    assert not states["active"] and states["disabled"]
+    assert any(call[-2:] == ["stop", "sshelper.service"] for call in calls) is active
+    assert any(call[-2:] == ["disable", "sshelper.service"] for call in calls) is not disabled
