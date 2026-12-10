@@ -1,0 +1,18 @@
+primary_region = "arn"
+kill_signal = "SIGTERM"
+kill_timeout = 30
+
+[build]
+  dockerfile = "deploy/fly/Dockerfile"
+
+[env]
+  DATABASE_URL = "sqlite:////data/sshelper.db"
+
+[[mounts]]
+  source = "sshelper_data"
+  destination = "/data"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "512mb"

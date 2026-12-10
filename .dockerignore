@@ -1,0 +1,16 @@
+**
+!requirements.txt
+!app/
+!app/**
+!deploy/
+!deploy/fly/
+!deploy/fly/Dockerfile
+!deploy/fly/start.sh
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*
+**/*.session
+**/*.session-*
+**/__pycache__/
+**/*.pyc
