@@ -21,8 +21,11 @@ def test_ssh_accepts_only_confirmed_timeout(monkeypatch):
         cutover.ssh("pass")
 
 
-@pytest.mark.parametrize("failure", [None, "deploy", "upload"])
-def test_cutover_stops_google_only_after_verified_deployment(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("failure", "resume"),
+    [(None, False), ("deploy", False), ("upload", False), (None, True)],
+)
+def test_cutover_stops_google_only_after_verified_deployment(tmp_path, monkeypatch, failure, resume):
     build = tmp_path / "build"
     stage = tmp_path / "stage"
     backups = tmp_path / "sshelper-backups"
@@ -68,9 +71,12 @@ def test_cutover_stops_google_only_after_verified_deployment(tmp_path, monkeypat
     monkeypatch.setattr(cutover, "service_active", lambda _: True)
     monkeypatch.setattr(cutover, "service_stopped", lambda _: True)
     monkeypatch.setattr(cutover, "service_disabled", lambda _: True)
-    monkeypatch.setattr(cutover, "poll_log", lambda *a, **k: events.append(("poll",)))
+    monkeypatch.setattr(
+        cutover, "fly_runtime_check",
+        lambda gram_ready: events.append(("runtime", gram_ready)),
+    )
     monkeypatch.setattr(cutover, "command", lambda *a, **k: (1 if failure == "upload" else 0, ""))
-    if failure == "deploy":
+    if failure == "deploy" and not resume:
         with pytest.raises(RuntimeError, match="deployment failed"):
             cutover.main()
         assert not cutover.stop_attempted
@@ -81,10 +87,16 @@ def test_cutover_stops_google_only_after_verified_deployment(tmp_path, monkeypat
         assert cutover.stop_attempted
         assert ("ssh", "activate") not in events
     else:
-        cutover.main()
+        cutover.main(resume=resume)
+        deployed = any(
+            e[0] == cutover.FLY and len(e) > 1 and e[1] == "deploy"
+            for e in events
+        )
+        assert deployed is (not resume)
         stop = next(i for i, e in enumerate(events) if e[:4] == ("sudo", "-n", "systemctl", "stop"))
         activate = events.index(("ssh", "activate"))
-        assert events.index(("poll",)) < stop < activate
+        assert events.index(("runtime", False)) < stop < activate
+        assert events.index(("runtime", True)) > activate
         assert cutover.stop_attempted
 
 

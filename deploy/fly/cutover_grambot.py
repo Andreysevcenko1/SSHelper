@@ -1,11 +1,9 @@
 """Migrate the running Google-hosted Gram bot to the existing Fly machine."""
 import base64
-from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import signal
 import sqlite3
@@ -90,20 +88,47 @@ def service_disabled(service):
     return output.strip() in {"disabled", "masked"}
 
 
-def poll_log(needle, since, timeout=180):
-    deadline = time.monotonic() + timeout
-    pattern = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)")
-    while time.monotonic() < deadline:
-        _status, logs = command([FLY, "logs", "--app", APP, "--no-tail"], timeout=25)
-        for line in logs.splitlines():
-            match = pattern.match(line)
-            if not match or needle not in line:
-                continue
-            timestamp = datetime.fromisoformat(match.group(1).replace("Z", "+00:00")).timestamp()
-            if timestamp >= since - 3:
-                return
-        time.sleep(5)
-    raise RuntimeError(f"Could not confirm startup log: {needle}")
+def fly_runtime_check(gram_ready):
+    gram_check = "assert gram" if gram_ready else "assert not gram"
+    ssh(f"""
+import json, urllib.error, urllib.request
+from pathlib import Path
+supervisor = None
+commands = []
+for proc in Path('/proc').glob('[0-9]*/cmdline'):
+    try:
+        commands.append((proc.parent.name, proc.read_bytes().split(b'\\0')))
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        pass
+assert any(b'/app/supervisor.py' in c for _, c in commands)
+assert any(b'-m' in c and b'app.main' in c for _, c in commands)
+gram = any(len(c) > 1 and c[0] == b'/opt/grambot-venv/bin/python' and c[1] == b'main.py' for _, c in commands)
+{gram_check}
+config = json.loads((Path('/data')/'grambot-config.json').read_text())
+supervisor_pid = next(pid for pid, c in commands if b'/app/supervisor.py' in c)
+with open('/proc/' + supervisor_pid + '/environ', 'rb') as f:
+    main_env = dict(x.split(b'=', 1) for x in f.read().split(b'\\0') if b'=' in x)
+ss_token = main_env.get(b'TELEGRAM_BOT_TOKEN', b'').decode()
+gram_token = config['TELEGRAM_BOT_TOKEN']
+assert ss_token and gram_token and ss_token != gram_token
+ids = []
+for token in (ss_token, gram_token):
+    url = 'https://api.telegram.org/bot' + token + '/getMe'
+    try:
+        with urllib.request.urlopen(url, timeout=15) as response:
+            result = json.load(response)
+    except (urllib.error.URLError, ValueError, OSError):
+        raise RuntimeError('Telegram authentication check failed') from None
+    assert result.get('ok') and result.get('result', {{}}).get('id')
+    ids.append(result['result']['id'])
+assert ids[0] != ids[1]
+if gram:
+    d = Path('/data')
+    gate = d/'.grambot-ready'
+    heartbeat = d/'grambot.heartbeat'
+    assert gate.is_file() and heartbeat.is_file()
+    assert heartbeat.stat().st_mtime >= gate.stat().st_mtime
+""")
 
 
 def make_final_snapshot(destination):
@@ -121,7 +146,7 @@ def make_final_snapshot(destination):
                 raise RuntimeError("Final Gram database is missing required tables")
 
 
-def main():
+def main(resume=False):
     global stop_attempted
     os.umask(0o077)
     os.chdir(BUILD)
@@ -160,13 +185,15 @@ assert hashlib.sha256((d/'grambot-config.json').read_bytes()).hexdigest() == {co
     if json.loads(config.read_text()) != json.loads((work / "grambot-config.json").read_text()):
         raise RuntimeError("Gram settings changed since staging")
 
-    print("Обновляем Fly; SSHelper ненадолго перезапустится.", flush=True)
-    deployed_at = time.time()
-    require(
-        [FLY, "deploy", "--app", APP, "--config", "fly.toml", "--ha=false",
-         "--remote-only", "--update-only"],
-        timeout=900, capture=False,
-    )
+    if resume:
+        print("Проверяем уже развёрнутую машину Fly; повторного deploy не будет.", flush=True)
+    else:
+        print("Обновляем Fly; SSHelper ненадолго перезапустится.", flush=True)
+        require(
+            [FLY, "deploy", "--app", APP, "--config", "fly.toml", "--ha=false",
+             "--remote-only", "--update-only"],
+            timeout=900, capture=False,
+        )
     if require([FLY, "machine", "list", "--app", APP, "--quiet"]).split() != [MACHINE]:
         raise RuntimeError("Fly machine count changed during deployment")
     ssh("""
@@ -188,20 +215,7 @@ try:
 except (urllib.error.URLError, ValueError, OSError):
     raise RuntimeError('Gram Telegram authentication failed') from None
 """)
-    poll_log("Starting Telegram polling", deployed_at)
-    ssh("""
-from pathlib import Path
-commands = []
-for proc in Path('/proc').glob('[0-9]*/cmdline'):
-    try:
-        commands.append(proc.read_bytes().split(b'\\0'))
-    except (FileNotFoundError, ProcessLookupError, PermissionError):
-        pass
-assert any(b'/app/supervisor.py' in c for c in commands)
-assert any(b'-m' in c and b'app.main' in c for c in commands)
-assert not any(len(c) > 1 and c[0] == b'/opt/grambot-venv/bin/python' and c[1] == b'main.py' for c in commands)
-assert not Path('/data/.grambot-ready').exists()
-""")
+    fly_runtime_check(gram_ready=False)
     if not service_active("grambot.service"):
         raise RuntimeError("Gram is no longer active on Google")
 
@@ -271,9 +285,7 @@ while time.monotonic() < deadline:
 else:
     raise RuntimeError('No fresh Gram heartbeat')
 """, timeout=140)
-    log_level = json.loads(config.read_text()).get("LOG_LEVEL", "INFO").upper()
-    if log_level not in {"WARNING", "WARN", "ERROR", "CRITICAL", "FATAL"}:
-        poll_log("grambot.app: Telegram bot @", started_at)
+    fly_runtime_check(gram_ready=True)
     print("ГОТОВО: Gram на Fly, SSHelper на Fly, Gram на Google остановлен.", flush=True)
     print(f"Финальная резервная копия: {final}", flush=True)
 
@@ -285,7 +297,9 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        main()
+        if sys.argv[1:] not in ([], ["--resume"]):
+            raise RuntimeError("Usage: cutover_grambot.py [--resume]")
+        main(resume=sys.argv[1:] == ["--resume"])
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
         print(f"ПЕРЕНОС ПРЕРВАН: {exc}", file=sys.stderr, flush=True)
         if stop_attempted:
